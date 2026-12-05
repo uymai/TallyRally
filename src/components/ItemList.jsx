@@ -98,6 +98,7 @@ export default function ItemList({ items, listId, playerName, uid, authReady, on
             name: playerName,
             points: increment(1),
             lastUpdated: serverTimestamp(),
+            lastItemId: itemId,
           },
           { merge: true }
         )
@@ -136,17 +137,21 @@ export default function ItemList({ items, listId, playerName, uid, authReady, on
           checkedAt: null,
         })
 
+        // Firestore rules only allow a score change of exactly -1, and never below 0.
         const current = scoreDoc.exists() ? (scoreDoc.data().points ?? 0) : 0
-        tx.set(
-          scoreRef,
-          {
-            uid,
-            name: playerName,
-            points: Math.max(0, current - 1),
-            lastUpdated: serverTimestamp(),
-          },
-          { merge: true }
-        )
+        if (current > 0) {
+          tx.set(
+            scoreRef,
+            {
+              uid,
+              name: playerName,
+              points: current - 1,
+              lastUpdated: serverTimestamp(),
+              lastItemId: itemId,
+            },
+            { merge: true }
+          )
+        }
       })
       updateDoc(doc(db, 'lists', listId), { lastActivityAt: serverTimestamp() }).catch(console.error)
     } catch (err) {

@@ -9,8 +9,10 @@ TallyRally is a **collaborative shopping list PWA** built with React + Firebase.
 | Layer | Technology |
 |-------|-----------|
 | UI framework | React 18 (functional components + hooks) |
-| Routing | React Router DOM v6 (HashRouter) |
+| Routing | React Router DOM v7 (HashRouter, declarative mode) |
 | Backend / DB | Firebase Firestore v10 (real-time subscriptions) |
+| Auth | Firebase Anonymous Auth (one uid per browser) |
+| Tests | Vitest + Testing Library (jsdom), run in GitHub Actions CI |
 | Drag & drop | @dnd-kit/core + @dnd-kit/sortable |
 | Build tool | Vite 5 |
 | Deployment | Vercel |
@@ -21,31 +23,38 @@ TallyRally is a **collaborative shopping list PWA** built with React + Firebase.
 ```
 TallyRally/
 ├── index.html              # HTML entry point (PWA meta tags)
-├── vite.config.js          # Vite config (React plugin only)
-├── vercel.json             # SPA rewrite rules + sw.js cache headers
+├── vite.config.js          # Vite config (React plugin + Vitest settings)
+├── vercel.json             # SPA rewrite rules, sw.js cache headers, security headers (CSP etc.)
+├── firestore.rules         # Firestore security rules (deployed separately, see Deployment)
+├── firebase.json           # Points the Firebase CLI at firestore.rules
+├── .github/workflows/ci.yml # npm ci, build, test on every push/PR
 ├── .env.local.example      # Firebase env var template
 ├── public/
 │   ├── manifest.json       # PWA manifest
-│   ├── sw.js               # Service worker (cache-first for shell assets)
+│   ├── sw.js               # Service worker (network-first navigations, cache-first static)
 │   └── icons/              # PWA icons (192px, 512px)
 └── src/
     ├── main.jsx            # Bootstrap: registers SW, renders HashRouter
     ├── App.jsx             # Route definitions (3 routes)
     ├── index.css           # Global CSS custom properties + base styles
-    ├── firebase.js         # Firestore init + exported utilities
+    ├── firebase.js         # Firestore + Auth init, re-exported SDK helpers
     ├── components/
     │   ├── HomeView.jsx    # Create new list
     │   ├── JoinView.jsx    # Join existing list by ID
     │   ├── ListView.jsx    # Main list UI (orchestrates child components)
     │   ├── AddItemForm.jsx # Add item form (writes to Firestore)
     │   ├── ItemList.jsx    # Drag-and-drop sortable item list
-    │   ├── Scoreboard.jsx  # Live player scores
+    │   ├── Scoreboard.jsx  # Live player scores (merges docs that share a name)
     │   └── ShareButton.jsx # Web Share API / copy-to-clipboard
     └── hooks/
+        ├── useAuth.js        # Anonymous sign-in; exposes { uid, authReady }
         ├── useListItems.js   # Firestore real-time items listener
         ├── useLocalOrder.js  # localStorage-based drag order (merged with Firestore)
+        ├── useRecentLists.js # Recently opened lists in localStorage (max 25)
         └── useScores.js      # Firestore real-time scores listener
 ```
+
+Tests are colocated as `*.test.js` / `*.test.jsx`.
 
 ## Routing
 
@@ -53,11 +62,15 @@ Routes are defined in `src/App.jsx` using HashRouter (hash-based URLs):
 
 | Route | Component | Purpose |
 |-------|-----------|---------|
-| `/` | `HomeView` | Create a new list |
-| `/:listId` | `JoinView` | Enter player name to join list |
-| `/:listId` (after join) | `ListView` | Main shopping list UI |
+| `/` | `HomeView` | Create a new list; shows recent lists |
+| `/join/:listId` | `JoinView` | Enter player name to join list |
+| `/list/:listId` | `ListView` | Main shopping list UI (redirects to `/join/:listId` if no name is set) |
 
-Player name is persisted in `localStorage` under `playerName`. Once set, joining a list goes straight to `ListView`.
+Shared links point at `/list/:listId`. localStorage keys:
+
+- `tallyrally_name`: the player's display name. Once set, opening a list goes straight to `ListView`.
+- `tallyrally_order_${listId}`: local drag order.
+- `tallyrally_recent_lists`: recently opened lists.
 
 ## Firestore Data Model
 
@@ -71,15 +84,30 @@ Player name is persisted in `localStorage` under `playerName`. Once set, joining
   - text: string
   - addedBy: string             # Player name
   - checkedOff: boolean
-  - checkedBy: string | null
+  - checkedBy: string | null    # Player name, for display
+  - checkedByUid: string | null # Auth uid; only this uid may uncheck
   - checkedAt: Timestamp | null
   - createdAt: Timestamp
 
-/lists/{listId}/scores/{playerName}
-  - name: string
-  - points: number              # Incremented atomically via Firestore increment()
+/lists/{listId}/scores/{uid}    # Keyed by anonymous-auth uid
+  - uid: string
+  - name: string                # Player name at the time of the last change
+  - points: number
+  - lastItemId: string          # Item checked/unchecked in the same transaction
   - lastUpdated: Timestamp
 ```
+
+Older lists (from before anonymous auth) may have score docs keyed by player name and checked items without `checkedByUid`; those items can't be unchecked.
+
+## Security Rules
+
+`firestore.rules` is the real security boundary: anyone can read, but writes need anonymous auth.
+
+- Lists: create with a valid name; afterwards only `lastActivityAt` may change.
+- Items: create unchecked; check off sets `checkedByUid` to the caller; only that uid may uncheck. No deletes.
+- Scores: a player writes only their own doc (`scores/{uid}`), and `points` may only move by exactly ±1 in the same transaction that checks off / unchecks the item named in `lastItemId` (enforced with `get()` / `getAfter()`). Points never go below 0. No deletes.
+
+If you change what check/uncheck writes, update the rules to match, or writes will start failing with `PERMISSION_DENIED`.
 
 ## Key Patterns
 
@@ -94,13 +122,13 @@ useEffect(() => {
 ```
 
 ### Firestore Transactions
-Check/uncheck operations use `runTransaction` to atomically update both the item and the player's score. Never split these into separate writes.
+Check/uncheck operations use `runTransaction` to atomically update both the item and the player's score. Never split these into separate writes: the score rules check the item's before/after state in the same commit, so a score write on its own is rejected. The score write must include `lastItemId`. Uncheck skips the score write when points are already 0.
 
 ### Local Drag Order
-`useLocalOrder.js` stores the item order in `localStorage` (key: `order_${listId}`). On each Firestore update it merges: preserves stored order for known items, appends new items at the end. This avoids round-trips to Firestore for UI-only reordering.
+`useLocalOrder.js` stores the item order in `localStorage` (key: `tallyrally_order_${listId}`). On each Firestore update it merges: preserves stored order for known items, appends new items at the end. This avoids round-trips to Firestore for UI-only reordering.
 
 ### lastActivityAt
-Every write operation (add item, check/uncheck) must update `lastActivityAt` on the parent list document. This timestamp is used by backend TTL purging logic.
+Every write operation (add item, check/uncheck) must update `lastActivityAt` on the parent list document. This timestamp is meant for a Firestore TTL policy that purges stale lists (configured in the Firebase console, not in this repo). For check/uncheck it is written just after the transaction, not inside it, to avoid contention on the list doc.
 
 ### Environment Variables
 All Firebase config is loaded from Vite env vars (must be prefixed `VITE_`):
@@ -131,9 +159,13 @@ npm run build
 
 # Preview production build locally
 npm run preview
+
+# Tests
+npm test          # watch mode
+npm run test:run  # single run (what CI runs)
 ```
 
-There is **no test suite**. Manual testing against a Firebase project is the current workflow.
+Unit tests mock Firestore, so they don't exercise `firestore.rules`. To check rules or a real end-to-end flow, run the Firebase emulators (`firebase emulators:start --only auth,firestore`) and point the app at them with `connectAuthEmulator` / `connectFirestoreEmulator` in a local, uncommitted change to `firebase.js`.
 
 ## Styling Conventions
 
@@ -165,18 +197,23 @@ Styles live in `src/index.css`. The design system uses CSS custom properties:
 
 ## PWA / Service Worker
 
-`public/sw.js` implements a **cache-first** strategy for the app shell and a **network-first** strategy for Firebase API calls. The shell cache (`tally-rally-v1`) includes: HTML, CSS, JS bundles, manifest, and icons. Do not cache Firebase URLs.
+`public/sw.js` uses **network-first** for navigations (so `index.html` is never stale, which previously caused a Safari blank screen when old JS hashes were requested) and **cache-first** for other GET requests. It precaches only the manifest and icons into `tallyrally-v2`; bump `CACHE_NAME` when that set changes. Firebase / Google API requests are never intercepted.
 
 `vercel.json` disables browser caching for `/sw.js` so updates are picked up immediately.
 
 ## Deployment
 
-Deployed on Vercel. All routes rewrite to `/index.html` (SPA behavior). Set Firebase env vars in the Vercel project dashboard. The `main` branch is the production branch.
+Deployed on Vercel. All non-asset routes rewrite to `/index.html` (SPA behavior). Set Firebase env vars in the Vercel project dashboard. The `main` branch is the production branch.
+
+`vercel.json` also sets a strict Content-Security-Policy. If you add a new external origin (fonts, analytics, another Firebase service), add it to the CSP or it will be blocked.
+
+Vercel does **not** deploy Firestore rules. After changing `firestore.rules`, deploy them with `firebase deploy --only firestore:rules`. Anonymous sign-in must be enabled in the Firebase console (Authentication → Sign-in method); without it the app silently stays read-only.
 
 ## What to Watch Out For
 
 - **Transactions are required** for check/uncheck — updating the item and score separately risks inconsistency.
 - **Always update `lastActivityAt`** on any list write; omitting it breaks TTL purging.
 - **Local order in `useLocalOrder`** is merged, not replaced — adding items to Firestore doesn't reset drag order.
-- **Rate limiting** is implemented in `ListView.jsx` — respect existing debounce/throttle patterns when adding new write operations.
-- **No authentication** — player identity is solely `localStorage` player name; do not add security-critical features without adding Firebase Auth first.
+- **Rate limiting** is client-side: `AddItemForm.jsx` ignores submits within 500 ms, and `ItemList.jsx` keeps an in-flight set so an item can't be checked twice at once. Follow the same pattern for new write operations.
+- **Identity is anonymous auth**: one uid per browser, plus a self-chosen display name. The same person on two devices has two uids (the scoreboard merges them by name for display). Don't build anything that assumes a uid is a durable account.
+- **Rules and client must change together.** See Security Rules.

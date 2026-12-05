@@ -46,6 +46,20 @@ describe('Scoreboard', () => {
     expect(aliceChip).toHaveClass('score-chip--leader')
   })
 
+  it('merges score docs that share a player name into one chip', () => {
+    const split = [
+      { id: 'uid-1', name: 'Alice', points: 2 },
+      { id: 'uid-2', name: 'Bob', points: 3 },
+      { id: 'uid-3', name: 'Alice', points: 2 },
+    ]
+    render(<Scoreboard scores={split} currentPlayer="Bob" />)
+    expect(screen.getAllByText('Alice')).toHaveLength(1)
+    const aliceChip = screen.getByText('Alice').closest('.score-chip')
+    expect(aliceChip).toHaveTextContent('4')
+    expect(aliceChip).toHaveClass('score-chip--leader')
+    expect(screen.getByText('Bob').closest('.score-chip')).not.toHaveClass('score-chip--leader')
+  })
+
   it('does not apply score-chip--leader to non-leaders', () => {
     render(<Scoreboard scores={scores} currentPlayer="Alice" />)
     const bobChip = screen.getByText('Bob').closest('.score-chip')
